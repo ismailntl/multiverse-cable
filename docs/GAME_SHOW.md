@@ -36,7 +36,7 @@ The current game runs entirely in the browser. Each clip arrives with its `sourc
 | The answer | Sent with the clip | Held on the server, sent only at the reveal |
 | Votes | Browser only | Posted to the server, one per player per round, rejected after the window closes |
 | Crowd split | None | Server tallies and sends it at the reveal |
-| Clip files | Both kinds are stored in S3 under the same pattern, but real clips are cut by our ffmpeg and AI clips come from the video model, so resolution, frame rate and encoder tags probably differ (not yet checked) | Every show clip re-encoded through one ffmpeg setting with metadata stripped, so the file itself gives nothing away |
+| Clip files | The file name gives the answer (`archive-…` for real, `clip-…` for AI). Checked on 8 samples: real clips are 30 s with sound, often 960×720 or 29.97 fps, encoded by an older ffmpeg; AI clips are mostly 6 s, often silent, 1280×720 or smaller | Every show clip renamed to a random id, cut to the same length, re-encoded through one ffmpeg setting with the same size, frame rate and audio track, metadata stripped |
 | Live updates | Players poll `/api/now` | Same polling, about once a second during a show. Server-sent events only if polling can't keep up |
 | Schedule | Endless playout | A show is a fixed list of rounds picked ahead of time; playout hands over to it at show time |
 
