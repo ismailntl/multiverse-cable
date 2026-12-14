@@ -12,3 +12,5 @@ public/samples
 # agent skills are reinstalled from skills-lock.json: npx remotion skills add
 .agents
 .claude
+build
+public/batch
