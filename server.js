@@ -19,6 +19,7 @@ import { GENRES } from './lib/shows.js';
 import { createCheckout, findPack, handleWebhook, stripeEnabled } from './lib/payments.js';
 import { minimumBid, priceTable, quote } from './lib/pricing.js';
 import { check as rateCheck, LIMITS } from './lib/ratelimit.js';
+import * as game from './lib/game.js';
 
 // An unknown channel falls back to main rather than erroring, so a stale link
 // keeps working after a channel is renamed or removed.
@@ -120,6 +121,36 @@ function publicClip(c) {
   };
 }
 
+// What a viewer may know about a clip. A Real or AI? clip whose round is still
+// open is reduced to what the player needs to show it: no title, genre, source,
+// bidder, prompt or creation time, any of which would give the answer away.
+// Once the round is over the full record goes out with the answer attached.
+function viewerClip(c, masked) {
+  if (!game.inGame(c)) return { ...publicClip(c), game: false };
+  if (masked) {
+    return {
+      id: c.id, file: c.file, url: c.url ?? null, channel: c.channel, duration: c.duration,
+      game: true, masked: true,
+    };
+  }
+  return { ...publicClip(c), game: true, masked: false, truth: game.truthOf(c) };
+}
+
+// A clip from the rewind list or the ticker: masked only while it is on air
+// with its vote open, or queued next, on any channel.
+const airedClip = (c) => viewerClip(c, game.inGame(c) && game.isOpen(c.id));
+
+// Anonymous player id for Real or AI? votes. No account needed to play.
+function playerId(req) {
+  const id = cookies(req).mc_pid;
+  return /^[a-f0-9]{32}$/.test(id ?? '') ? { id, fresh: false } : { id: crypto.randomBytes(16).toString('hex'), fresh: true };
+}
+function playerCookie(id) {
+  const bits = [`mc_pid=${id}`, 'HttpOnly', 'Path=/', 'SameSite=Lax', `Max-Age=${365 * 86400}`];
+  if (config.secureCookies) bits.push('Secure');
+  return bits.join('; ');
+}
+
 // Live viewer presence. /api/now is polled by every open player, so it doubles
 // as a heartbeat; entries expire after viewerTtlSec.
 const viewers = new Map(); // key -> lastSeen ms
@@ -186,13 +217,70 @@ const server = http.createServer(async (req, res) => {
       // watching ?channel=shopping sees the same segment at the same moment.
       const ch = channelParam(url);
       const now = playout.nowPlaying(ch);
+      let live = null;
+      if (now) {
+        const t = Date.now();
+        const inGame = game.inGame(now.clip);
+        const closes = inGame ? game.closesAt(now.entry, now.clip) : null;
+        live = {
+          clip: viewerClip(now.clip, inGame && t < closes),
+          offset: Math.round(now.offset * 10) / 10,
+          // the round this airing is: votes go to it, the reveal is read from it
+          ...(inGame ? { airing: game.airingKey(ch, now.entry), closesAt: closes } : {}),
+        };
+      }
       return json(res, 200, {
         viewers: viewerCount(),
         channel: ch,
-        now: now ? { clip: publicClip(now.clip), offset: Math.round(now.offset * 10) / 10 } : null,
-        upNext: playout.upNext(3, ch).map((u) => ({ clip: publicClip(u.clip), startsAt: u.startsAt, paid: u.priority })),
+        now: live,
+        // queued clips have not aired, so a game clip is always masked here
+        upNext: playout.upNext(3, ch).map((u) => ({ clip: viewerClip(u.clip, game.inGame(u.clip)), startsAt: u.startsAt, paid: u.priority })),
         serverTime: Date.now(),
       });
+    }
+
+    // --- Real or AI? ---------------------------------------------------------
+
+    // One call per player per airing, only while the vote window is open. The
+    // response never carries the answer; that comes from /api/reveal.
+    if (req.method === 'POST' && url.pathname === '/api/vote') {
+      if (limited(res, req, 'vote')) return;
+      let body;
+      try { body = JSON.parse(await readBody(req, 2000) || '{}'); } catch { return json(res, 400, { error: 'bad request' }); }
+      const call = body.call === 'real' || body.call === 'ai' ? body.call : null;
+      if (!call || typeof body.airing !== 'string') return json(res, 400, { error: 'airing and call (real|ai) are required' });
+      // A cleared cookie is a new player, so cap calls per address per airing
+      // too; a household or office behind one address still fits under it.
+      const perIp = rateCheck('vote-airing', `${clientIp(req)}|${body.airing}`, LIMITS['vote-airing']);
+      if (!perIp.allowed) return json(res, 429, { error: 'too many calls on this clip from your network' });
+      const p = playerId(req);
+      const headers = p.fresh ? { 'Set-Cookie': playerCookie(p.id) } : {};
+      let r;
+      try {
+        r = await game.castVote({ airing: body.airing, player: p.id, call, ip: clientIp(req) });
+      } catch (e) {
+        console.warn('[vote] store failed:', e.message);
+        return json(res, 503, { error: 'votes are not being counted right now' }, headers);
+      }
+      if (!r.ok) return json(res, r.code, { error: r.error }, headers);
+      return json(res, 200, { ok: true, call, closesAt: r.closesAt }, headers);
+    }
+
+    // The answer for a clip, once its round is over everywhere, with how the
+    // room (this airing) and everyone ever called it. Asking early gets 425.
+    if (req.method === 'GET' && url.pathname === '/api/reveal') {
+      const id = url.searchParams.get('clip') ?? '';
+      const clip = db.clips().find((c) => c.id === id);
+      if (!clip) return json(res, 404, { error: 'unknown clip' });
+      if (!game.inGame(clip)) return json(res, 200, { clip: viewerClip(clip, false), truth: null, split: null });
+      if (game.isOpen(clip.id)) {
+        return json(res, 425, { error: 'this round is still open', retryInMs: 400 });
+      }
+      const a = game.parseAiring(url.searchParams.get('airing'));
+      const airing = a && a.clipId === clip.id ? url.searchParams.get('airing') : null;
+      let split = null;
+      try { split = await game.split(clip.id, airing); } catch (e) { console.warn('[reveal] split failed:', e.message); }
+      return json(res, 200, { clip: viewerClip(clip, false), truth: game.truthOf(clip), split });
     }
 
     // DVR: the last N clips in broadcast order so a viewer can rewind
@@ -200,7 +288,7 @@ const server = http.createServer(async (req, res) => {
       const n = Math.min(30, Math.max(1, parseInt(url.searchParams.get('n') ?? '12', 10)));
       return json(res, 200, {
         clips: playout.history(n, channelParam(url))
-          .map((h) => ({ ...publicClip(h.clip), airedAt: h.startedAt, paid: h.priority })),
+          .map((h) => ({ ...airedClip(h.clip), airedAt: h.startedAt, paid: h.priority })),
       });
     }
 
@@ -233,7 +321,7 @@ const server = http.createServer(async (req, res) => {
         channel: channelParam(url),
         channels: Object.entries(playout.CHANNELS).map(([key, c]) => ({ key, label: c.label })),
         recentClips: playout.history(12, channelParam(url))
-          .map((h) => ({ ...publicClip(h.clip), airedAt: h.startedAt, paid: h.priority })),
+          .map((h) => ({ ...airedClip(h.clip), airedAt: h.startedAt, paid: h.priority })),
         genIntervalSec: config.genIntervalSec,
         genres: GENRES.map((g) => ({ key: g.key, label: g.label })),
         packs: config.creditPacks,

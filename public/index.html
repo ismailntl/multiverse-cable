@@ -720,6 +720,8 @@
   .gores { font-family: var(--mono); font-size: 11.5px; letter-spacing: .4px; color: #cbd5e1;
            min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .gores.ok { color: var(--green); } .gores.bad { color: var(--red); }
+  .gosplit { font-family: var(--mono); font-size: 11px; letter-spacing: .3px; color: #94a3b8; }
+  .gosplit:empty { display: none; }
   .gores:empty { display: none; }
   .gosc { font-family: var(--mono); font-size: 11.5px; color: var(--faint); white-space: nowrap;
           margin-left: auto; flex: 0 0 auto; }
@@ -1043,6 +1045,7 @@
           <button type="button" class="gob real" id="voteReal" aria-label="vote real — genuine archival footage">REAL</button>
           <button type="button" class="gob ai" id="voteAi" aria-label="vote AI — machine-generated">AI</button>
           <span class="gores" id="goResult" aria-live="polite"></span>
+          <span class="gosplit" id="goSplit"></span>
           <span class="gosc" id="goScore"></span>
           <button type="button" class="raireset" id="goReset" title="reset your Real or AI? score" aria-label="reset your Real or AI? score">↺</button>
         </div>
@@ -1560,10 +1563,14 @@ const game = {
 };
 let curClip = null;
 
-// viewer uploads are neither machine-made nor archival — they sit the game out
+// The server decides what is in the game and holds the answer while a clip's
+// round is open: a live clip arrives masked (no source, title or genre) and its
+// answer comes from /api/reveal once voting closes, about 2 s before the clip
+// ends. Clips that have already aired (rewind) arrive with the answer and are
+// played locally for practice. Uploads, ads and live shopping sit out.
 function gameTruth(c) {
-  if (!c || c.source === 'upload') return null;
-  return c.source === 'archive' ? 'real' : 'ai';
+  if (!c || !c.game || c.masked) return null;
+  return c.truth === 'real' || c.truth === 'ai' ? c.truth : null;
 }
 const truthLabel = (t) => t === 'real' ? 'genuine archival footage' : 'AI-generated';
 const truthShort = (t) => t === 'real' ? 'ARCHIVAL' : 'AI-GENERATED';
@@ -1586,12 +1593,7 @@ function saveGame() {
 }
 
 // the single place the on-screen provenance chrome is written.
-// The TITLE is provenance too — "1950s newsreel: Atom Age Farming" answers the
-// question on its own — so it stays hidden until the round resolves, leaving
-// the channel number as the only thing on the chyron.
 function renderProvenance() {
-  // Titles are not shown at all: they gave the Real-or-AI answer away and
-  // added nothing the channel number doesn't. Provenance still reveals.
   const c = curClip;
   if (!c) return;
   const b = $('badge'), masked = gameMasking();
@@ -1600,6 +1602,11 @@ function renderProvenance() {
     // second prompt on the picture just eats the frame.
     b.className = 'badge quiz';
     b.textContent = '';
+  } else if (c.game && c.masked) {
+    // The round is over but the answer never arrived (network or server
+    // trouble). The picture is never left unlabelled.
+    b.className = 'badge ai';
+    b.textContent = '◈ MAY BE AI-GENERATED';
   } else {
     const tag = clipBadge(c);
     b.className = 'badge' + tag.cls;
@@ -1610,44 +1617,47 @@ function renderProvenance() {
   // viewer could call it, and the channel number already identifies the slot.
   const t = $('title');
   if (t) { t.hidden = true; t.textContent = ''; }
-  $('credit').textContent = masked ? 'provenance hidden until you call it' : clipCredit(c);
+  $('credit').textContent = masked ? 'provenance hidden until the round closes'
+    : (c.game && c.masked) ? 'provenance unavailable' : clipCredit(c);
 }
 
-// one round per clip — a forced re-tune to the same clip never re-opens it,
-// and a clip already called keeps its verdict if it comes round again
-function startRound(clip) {
-  curClip = clip;
+// One round per clip: a forced re-tune to the same clip never re-opens it,
+// and a clip already called keeps its verdict if it comes round again.
+// `live` = {airing, closesAt} when the clip is on air with its round open.
+function startRound(clip, live = null) {
   if (game.round.clipId === clip.id) { renderProvenance(); renderGame(); return; }
+  curClip = clip;
   // whatever was on screen is leaving — its provenance can never stay masked
   game.round.revealed = true;
   clearTimeout(game.timer); game.timer = null;
-  const truth = gameTruth(clip);
   const past = game.played.get(clip.id);
-  game.round = past
-    ? { clipId: clip.id, truth, eligible: !!truth, voted: past.voted, correct: past.correct, revealed: true }
-    : { clipId: clip.id, truth, eligible: !!truth, voted: null, correct: null, revealed: !truth };
-  // 0 means no early cutoff — the clip's own end drives the reveal.
-  if (gameMasking() && GAME_REVEAL_MS > 0) game.timer = setTimeout(autoReveal, GAME_REVEAL_MS);
+  if (!clip.game) {
+    game.round = { clipId: clip.id, truth: null, eligible: false, voted: null, correct: null, revealed: true };
+  } else if (clip.masked) {
+    // A live round: the answer stays on the server until voting closes.
+    game.round = { clipId: clip.id, truth: null, eligible: true, voted: null, correct: null,
+      revealed: false, server: true, airing: live ? live.airing : null, split: null, asking: false };
+    if (live && live.closesAt != null) {
+      const wait = Number(live.closesAt) - serverSkew - Date.now();
+      game.timer = setTimeout(revealRound, Math.max(0, wait));
+    }
+  } else {
+    const truth = gameTruth(clip);
+    // Already aired. On live that means you tuned in after voting closed; on
+    // rewind it is a practice round played against the answer we were sent.
+    const practice = rewind.active && !past;
+    game.round = past
+      ? { clipId: clip.id, truth, eligible: !!truth, voted: past.voted, correct: past.correct, revealed: true }
+      : { clipId: clip.id, truth, eligible: !!truth, voted: null, correct: null, revealed: !practice };
+  }
   renderProvenance();
   renderGame();
 }
-// no vote is no score — but the truth still goes back on screen
-function autoReveal() {
-  if (!game.round.eligible || game.round.revealed) return;
-  clearTimeout(game.timer); game.timer = null;
-  game.round.revealed = true;
-  if (game.round.clipId != null && !game.played.has(game.round.clipId)) {
-    game.played.set(game.round.clipId, { voted: null, correct: null });
-  }
-  renderProvenance(); renderGame(); renderTicker();
-}
-function castVote(answer) {
-  const r = game.round;
-  if (!r.eligible || r.revealed || r.voted) return;
-  clearTimeout(game.timer); game.timer = null;
-  r.voted = answer;
-  r.correct = answer === r.truth;
-  r.revealed = true;
+
+function scoreCall(r) {
+  if (!r.voted || !r.truth) return;
+  r.correct = r.voted === r.truth;
+  if (game.played.has(r.clipId)) return;   // a clip that comes round again never scores twice
   game.score.total++;
   if (r.correct) {
     game.score.correct++;
@@ -1657,12 +1667,116 @@ function castVote(answer) {
   game.played.set(r.clipId, { voted: r.voted, correct: r.correct });
   if (game.played.size > 200) game.played.delete(game.played.keys().next().value);
   saveGame();
+}
+
+function splitText(split) {
+  if (!split) return '';
+  const pct = (x) => Math.round((100 * x.ai) / x.n);
+  const bits = [];
+  if (split.room && split.room.n > 0) bits.push(`tonight ${pct(split.room)}% said AI`);
+  if (split.allTime && split.allTime.n > 0) {
+    bits.push(`all-time ${pct(split.allTime)}% of ${split.allTime.n} player${split.allTime.n === 1 ? '' : 's'}`);
+  }
+  return bits.join(' · ');
+}
+
+// Ask the server for the answer. An early ask gets 425 and retries; if the
+// answer never comes the round still closes, under the "may be AI" label.
+async function revealRound(attempt = 0) {
+  const r = game.round;
+  if (!r.eligible || r.revealed || !r.server) return;
+  if (r.asking && attempt === 0) return;
+  r.asking = true;
+  clearTimeout(game.timer); game.timer = null;
+  const id = r.clipId;
+  try {
+    const q = '/api/reveal?clip=' + encodeURIComponent(id) + (r.airing ? '&airing=' + encodeURIComponent(r.airing) : '');
+    const res = await fetch(q);
+    const b = await res.json().catch(() => ({}));
+    if (game.round !== r || r.revealed) return;
+    if (res.status === 425 && attempt < 25) {
+      game.timer = setTimeout(() => revealRound(attempt + 1), Number(b.retryInMs) || 400);
+      return;
+    }
+    if (!res.ok) throw new Error(b.error || 'HTTP ' + res.status);
+    r.truth = b.truth === 'real' || b.truth === 'ai' ? b.truth : null;
+    r.split = b.split || null;
+    if (b.clip && b.clip.id === id) { curClip = b.clip; setAdBadge(b.clip); }
+  } catch {
+    if (game.round !== r || r.revealed) return;
+  }
+  finishRound(r);
+}
+function finishRound(r) {
+  r.asking = false;
+  r.revealed = true;
+  if (r.voted && r.truth) {
+    scoreCall(r);
+    const extra = splitText(r.split);
+    toast((r.correct ? '✓ Correct — ' : '✗ Not quite — ') + truthLabel(r.truth) + (extra ? ' · ' + extra : ''),
+      r.correct ? 'ok' : 'err');
+  } else if (r.clipId != null && !game.played.has(r.clipId)) {
+    game.played.set(r.clipId, { voted: null, correct: null });
+  }
   renderProvenance(); renderGame(); renderTicker();
-  toast((r.correct ? '✓ Correct — ' : '✗ Not quite — ') + truthLabel(r.truth), r.correct ? 'ok' : 'err');
+}
+
+// no vote is no score — but the truth still goes back on screen
+function autoReveal() {
+  if (!game.round.eligible || game.round.revealed) return;
+  if (game.round.server) { revealRound(); return; }
+  clearTimeout(game.timer); game.timer = null;
+  game.round.revealed = true;
+  if (game.round.clipId != null && !game.played.has(game.round.clipId)) {
+    game.played.set(game.round.clipId, { voted: null, correct: null });
+  }
+  renderProvenance(); renderGame(); renderTicker();
+}
+
+async function castVote(answer) {
+  const r = game.round;
+  if (!r.eligible || r.revealed || r.voted) return;
+  if (!r.server) {
+    // practice round on something that already aired: the answer is local
+    clearTimeout(game.timer); game.timer = null;
+    r.voted = answer;
+    r.revealed = true;
+    scoreCall(r);
+    renderProvenance(); renderGame(); renderTicker();
+    toast((r.correct ? '✓ Correct — ' : '✗ Not quite — ') + truthLabel(r.truth), r.correct ? 'ok' : 'err');
+    return;
+  }
+  if (!r.airing) return;
+  r.voted = answer;               // locked in; the answer comes when voting closes
+  renderGame();
+  try {
+    const res = await fetch('/api/vote', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ airing: r.airing, call: answer }),
+    });
+    const b = await res.json().catch(() => ({}));
+    if (game.round !== r) return;
+    if (res.ok || res.status === 409) {
+      toast('Locked in: ' + (answer === 'real' ? 'REAL' : 'AI') + ' — the answer lands before the clip ends', 'ok');
+    } else if (res.status === 410) {
+      r.voted = null;             // too late to count
+      toast('Too late — voting closed on this clip', 'err');
+      revealRound();
+    } else if (res.status === 503) {
+      toast('Called — the room count is down, your score still counts', '');
+    } else {
+      r.voted = null;
+      toast('✗ ' + (b.error || 'could not send your call'), 'err');
+    }
+  } catch {
+    if (game.round === r) toast('Called — offline, your score still counts', '');
+  }
+  renderGame();
 }
 function renderGame() {
   const r = game.round;
-  const canVote = r.eligible && !r.revealed;
+  const canVote = r.eligible && !r.revealed && !r.voted;
+  const locked = r.eligible && !r.revealed && !!r.voted;
 
   // ---- the strip under the picture ----
   const vr = $('voteReal'), va = $('voteAi');
@@ -1676,14 +1790,18 @@ function renderGame() {
   res.className = 'gores';
   // while the round is open the label is the prompt — the row stays one line
   if (!r.clipId) res.textContent = 'tuning in…';
-  else if (!r.eligible) res.textContent = 'viewer upload';
+  else if (!r.eligible) res.textContent = curClip && curClip.source === 'upload' ? 'viewer upload' : 'not in the game';
   else if (canVote) res.textContent = '';
+  else if (locked) res.textContent = '🔒 ' + (r.voted === 'real' ? 'REAL' : 'AI') + ' · answer before it ends';
+  else if (!r.truth) res.textContent = '⏱ answer unavailable';
   else if (r.voted) {
     res.className = 'gores ' + (r.correct ? 'ok' : 'bad');
     res.textContent = (r.correct ? '✓ ' : '✗ ') + truthShort(r.truth);
   } else {
     res.textContent = '⏱ ' + truthShort(r.truth);
   }
+  const sp = $('goSplit');
+  if (sp) sp.textContent = r.revealed && r.truth ? splitText(r.split) : '';
 
   const s = game.score;
   $('goScore').textContent = `${s.correct}/${s.total} · streak ${s.streak}`;
@@ -1739,7 +1857,7 @@ async function tune(force = false, heartbeat = false) {
     $('ch').textContent = 'CH ' + now.clip.channel;
     setAdBadge(now.clip);
     // the title is written by renderProvenance — it is masked until the reveal
-    startRound(now.clip);
+    startRound(now.clip, now.airing ? { airing: now.airing, closesAt: now.closesAt } : null);
 
     player.src = clipSrc(now.clip);
     player.currentTime = Math.max(0, now.offset);
@@ -1818,7 +1936,7 @@ renderLiveStat();
 let tickerClips = [];
 function renderTicker() {
   const rows = tickerClips
-    .filter(c => !(gameMasking() && c.id === currentClipId))
+    .filter(c => c.title && !(gameMasking() && c.id === currentClipId))
     .map(c => `CH ${c.channel} — ${c.title}`);
   $('tickerText').textContent = (rows.join('   ✦   ') || 'SIGNAL ACQUIRED') +
     '   ✦   BID TO PROGRAM THE NEXT DIMENSION   ✦   AI-GENERATED + PUBLIC-DOMAIN ARCHIVE + VIEWER UPLOADS   ✦   18+ · AI CLIPS AIR WITH NO HUMAN PRE-REVIEW';
