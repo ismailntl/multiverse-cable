@@ -76,6 +76,33 @@ The number that matters is **how many players come back for another show within 
 
 Also watched: players per show, share-grid clicks, and posts' view counts.
 
+## Making clips hard to call
+
+Checked 14 December 2026 on the current library. If the AI clips are easy to spot, there is no game.
+
+**The library as it stands.** Of 223 AI clips in the non-shopping genres, about 20 could pass as real at a glance: empty rooms, nature, a car in the rain, a few retro TV faces. The rest show clay puppets, dragons, monster trucks or garbled on-screen text, because every channel genre asks for absurd comedy.
+
+**What gives AI clips away, beyond the subject.** We put 22 of the best AI clips and 22 real ones through the same finish and looked at them shuffled. The finish evens out the look, but these still gave AI clips away:
+- staging: faces centred in the frame, model-looking people, shallow depth of field and studio lighting;
+- missing eras: the real side has things no AI clip copied, such as 1940s black and white, council meetings on a fixed camera and 1980s computer shows.
+
+**What we do about it:**
+
+1. **Archival prompts** (`lib/archival.js`). Eight looks, each copying one source our real clips come from: 1940s educational film, 1960s home movie, 1970s industrial film, 1980s computer show, 1980s local TV, a public meeting, 1960s nature film, and 1990s camcorder. The subjects are dull on purpose. The direction asks for plain faces, off-centre framing, deep focus and flat light, and nothing funny or impossible.
+2. **One finish for every clip** (`lib/normalize.js`). Real and AI clips are all treated the same way:
+   - black bars cropped off and the picture cut to 4:3;
+   - softened to standard definition, given an 18 fps judder, faded colour, grain and a vignette;
+   - exactly 6 seconds and 960×720 at 24 fps, with the same projector hiss replacing the sound;
+   - metadata stripped and a random file name.
+
+   On the 44-clip test, every file came out with identical stream settings.
+3. **Keep what fools people.** Practice-mode votes (PR #14) show which AI clips nearly everyone gets right. Those are dropped from shows and posts, and the ones that fool the room move to the late rounds.
+4. **No fake history.** Archival prompts never show real events, places, landmarks, famous people, news or politics. Every AI clip is revealed in the game and labelled as AI wherever it is posted.
+
+`node scripts/game-clips.js both 20 --budget 2` makes a test set, off air, without touching the database. It writes 20 real and 20 new AI clips under random names, an answer key, and `blind.html` to play them blind. A score near 50% means the clips are hard to tell apart.
+
+**Blocked:** the fal key in `.env` is rejected by fal (401 on every endpoint), and the Bedrock login for the Multiverse AWS account has expired. New AI clips need a working fal key, or an `aws sso login` on this server.
+
 ## Cheating
 
 At HQ Trivia, players searched the web for answers. Here the equivalent is an AI-detector tool. Holding the answer on the server and re-encoding the files closes the easy routes. A 10-second window with no pause leaves little time to run a detector. Winners of a night can be spot-checked for answer timing that looks automated.

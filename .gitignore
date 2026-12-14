@@ -13,3 +13,5 @@ supabase/.temp/
 data/stream-cache/
 .env.bak*
 .env.*.bak
+.claude/worktrees/
+data/game-clips/
