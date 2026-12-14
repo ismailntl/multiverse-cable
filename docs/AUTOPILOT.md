@@ -58,7 +58,25 @@ Give it 4 weeks of daily posting before judging; new accounts start slow. The nu
 
 ## Build order
 
-1. Renderer and checks, run by hand on today's library. Output: a folder of videos.
-2. Postiz posting with caps, log and kill switch, on one platform first.
+1. Renderer and checks, run by hand on today's library. Output: a folder of videos. **Built** (14 Dec 2026).
+2. Postiz posting with caps, log and kill switch, on one platform first. **Built, not yet connected** (14 Dec 2026).
 3. The learning loop and the weekly report.
 4. Streamer email, after host mode exists.
+
+## How the pieces run
+
+Run in this order. Each step writes a folder the next step reads.
+
+1. **Make clips.** `node scripts/game-clips.js both 20 --budget 2` writes normalised real and AI clips with an answer key (see docs/GAME_SHOW.md, "Making clips hard to call"). This needs a working fal key.
+2. **Render.** `cd video && node scripts/render-batch.mjs <clips folder> --count 6` makes 9:16 shorts and `posts.json`.
+   - The checks run first. Clip titles and subjects go through the moderation and copyright filter, and real clips whose title looks like a person's name are dropped. Dropped clips are listed in `posts.json`.
+   - Captions come from fixed templates, so they can't make claims about real events. Each caption carries a line saying some clips in the series are AI.
+3. **Post.** `node scripts/autopost.js video/out/<batch>` posts at most one short per channel per run, through the Postiz API. From cron, every 4 hours:
+   `0 */4 * * * cd ~/multiverse-cable && node scripts/autopost.js video/out/<batch> >> data/autopilot.log 2>&1`
+   - Nothing is sent unless `AUTOPILOT_ENABLED=1` and `POSTIZ_API_KEY` are both set. Without them it prints what it would post.
+   - `AUTOPILOT_DAILY_CAP` (default 2) limits posts per channel per day, Mountain time. A video is never posted twice to the same channel.
+   - Every post sets the platform's AI-content flag: TikTok `video_made_with_ai`, YouTube `made_with_ai`, Instagram `made_with_ai`.
+   - A channel pauses itself in `data/autopilot-paused.json` if Postiz reports it disabled or refuses a post. It stays paused until that entry is deleted. Slow-downs (429) and server errors are retried on the next run.
+   - Every post, error and pause is logged to `data/autopilot-log.jsonl`.
+
+TikTok posts go out by direct post, which needs the TikTok account connected in Postiz with posting rights. Postiz's documented rate limit is 30 to 100 requests an hour, and one run uses at most 1 + 2 per channel.
